@@ -167,11 +167,11 @@
       durationSec: 10,
       paused: false,
       question: null,
-      players: {}, // { clientId: { name, avatar, score, prevRank, lastCorrect, answeredQ, choice } }
+      players: {},
       answerCount: 0
     };
     let hostLoopTimer = null;
-    let hostAnimFrame = null;
+    let hostTickInterval = null;
     let hostPhaseStartPerf = 0;
     let hostPhaseDurationMs = 0;
     let hostRemainingOnPauseMs = 0;
@@ -186,12 +186,11 @@
     let playerLocalDurationMs = 10000;
     let playerAnimFrame = null;
 
-    // URL 파라미터에서 방 코드 자동 추출 (?room=1234)
     const urlParams = new URLSearchParams(window.location.search);
     const presetRoom = (urlParams.get('room') || '').replace(/\D/g, '').slice(0, 4);
 
     // ==========================================
-    // 3. MQTT 연결 초기화 (자동 재연결 + 브로커 폴백)
+    // 3. MQTT 연결 초기화
     // ==========================================
     function connectMQTT() {
       const url = BROKERS[brokerIdx];
@@ -252,7 +251,7 @@
     }
 
     function topicBase(code) {
-      return `kg_bizquiz_2026_v3/room/${code}`;
+      return `kg_bizquiz_2026_v4/room/${code}`;
     }
 
     function subscribeRoomTopics(code) {
@@ -298,17 +297,34 @@
           render();
           publishHostState();
         } else if (topic === `${base}/answer`) {
-          const { clientId, qIndex, choiceIndex } = data;
+          const { clientId, qIndex, choiceIndex, name, avatar } = data;
           if (hostState.phase !== 'QUESTION') return;
           if (qIndex !== hostState.qIndex) return;
+
+          // 입장 패킷이 유실되었을 경우를 대비한 자동 등록 보완
+          if (!hostState.players[clientId] && name) {
+            hostState.players[clientId] = {
+              name,
+              avatar: avatar || '🙂',
+              score: 0,
+              prevRank: null,
+              lastCorrect: null,
+              answeredQ: -1,
+              choice: null
+            };
+          }
+
           const p = hostState.players[clientId];
-          if (!p || p.answeredQ === qIndex) return;
+          const realQuestion = quizQuestions[qIndex];
+          if (!p || !realQuestion || p.answeredQ === qIndex) return;
 
           p.answeredQ = qIndex;
           p.choice = choiceIndex;
-          const isCorrect = (choiceIndex === hostState.question.answerIndex);
+          const isCorrect = (Number(choiceIndex) === Number(realQuestion.answerIndex));
           p.lastCorrect = isCorrect;
-          if (isCorrect) p.score += 1;
+          if (isCorrect) {
+            p.score = (p.score || 0) + 1;
+          }
 
           hostState.answerCount = Object.values(hostState.players).filter(x => x.answeredQ === qIndex).length;
           updateHostAnswerCounter();
@@ -336,11 +352,11 @@
     function buildQuizFromPairs(pairs) {
       const valid = pairs.filter(p => p.en && p.ko);
       const total = Math.min(20, valid.length);
-      const half = Math.floor(total / 2); // 10개 뜻 맞추기, 10개 영어 표현 맞추기
+      const half = Math.floor(total / 2);
       const selected = shuffle(valid).slice(0, total);
 
       const questions = selected.map((item, idx) => {
-        const isMeaningQuiz = idx < half; // 앞 10개: 영어 -> 한국어 뜻, 뒤 10개: 한국어 -> 영어 표현
+        const isMeaningQuiz = idx < half;
         const others = shuffle(valid.filter(x => x.en !== item.en && x.ko !== item.ko));
         const distractors = [];
         for (const o of others) {
@@ -361,24 +377,6 @@
       });
 
       return shuffle(questions);
-    }
-
-    function parseRawPairs(rawText) {
-      const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      const result = [];
-      let pendingEn = null;
-      for (const line of lines) {
-        if (line.startsWith(':') || line.startsWith('：')) {
-          const ko = line.replace(/^[:：]\s*/, '').trim();
-          if (pendingEn && ko) {
-            result.push({ en: pendingEn, ko });
-            pendingEn = null;
-          }
-        } else {
-          pendingEn = line;
-        }
-      }
-      return result;
     }
 
     // ==========================================
@@ -468,11 +466,10 @@
 
     function startQuestionPhase(qIdx) {
       clearTimeout(hostLoopTimer);
-      cancelAnimationFrame(hostAnimFrame);
+      clearInterval(hostTickInterval);
       botTimers.forEach(t => clearTimeout(t));
       botTimers = [];
 
-      // 직전 순위 저장
       const sortedPrev = getSortedPlayers();
       sortedPrev.forEach((p, idx) => {
         hostState.players[p.id].prevRank = idx + 1;
@@ -487,7 +484,7 @@
         type: q.type,
         prompt: q.prompt,
         options: q.options,
-        answerIndex: null // 문제 풀이 중에는 정답 인덱스 숨김
+        answerIndex: null
       };
       hostState.answerCount = 0;
 
@@ -501,7 +498,7 @@
       publishHostState();
       playTone(523.25, 0.15, 'triangle', 0.15);
 
-      // 가상 참가자(봇) 자동 응답 예약
+      // 가상 참가자(봇) 자동 응답
       Object.keys(hostState.players).filter(id => id.startsWith('bot_')).forEach(botId => {
         const delay = 1200 + Math.random() * Math.max(2000, (questionSec - 2) * 1000);
         const t = setTimeout(() => {
@@ -520,14 +517,14 @@
         botTimers.push(t);
       });
 
-      // 진행자 타이머 시작 (10초 + 0.7초 네트워크 수신 유예 버퍼)
       hostPhaseStartPerf = performance.now();
       hostPhaseDurationMs = questionSec * 1000;
       runHostQuestionTimer();
     }
 
     function runHostQuestionTimer() {
-      const tick = () => {
+      clearInterval(hostTickInterval);
+      hostTickInterval = setInterval(() => {
         if (hostState.phase !== 'QUESTION' || hostState.paused) return;
         const elapsed = performance.now() - hostPhaseStartPerf;
         const remaining = Math.max(0, hostPhaseDurationMs - elapsed);
@@ -537,26 +534,23 @@
         if (secEl) secEl.textContent = (remaining / 1000).toFixed(1) + '초';
         if (barEl) barEl.style.transform = `scaleX(${remaining / hostPhaseDurationMs})`;
 
-        if (remaining > 0) {
-          hostAnimFrame = requestAnimationFrame(tick);
-        } else {
-          // 0.0초 도달 후 0.7초 유예 뒤 정답 공개
+        if (remaining <= 0) {
+          clearInterval(hostTickInterval);
+          // 0.0초 도달 후 0.7초 네트워크 수신 유예 뒤 정답 공개
           hostLoopTimer = setTimeout(() => {
             if (hostState.phase === 'QUESTION' && !hostState.paused) {
               startRevealPhase();
             }
           }, 700);
         }
-      };
-      hostAnimFrame = requestAnimationFrame(tick);
+      }, 50);
     }
 
     function startRevealPhase() {
       clearTimeout(hostLoopTimer);
-      cancelAnimationFrame(hostAnimFrame);
+      clearInterval(hostTickInterval);
 
       const q = quizQuestions[hostState.qIndex];
-      // 미응답자 오답 처리
       Object.values(hostState.players).forEach(p => {
         if (p.answeredQ !== hostState.qIndex) {
           p.lastCorrect = false;
@@ -611,7 +605,7 @@
       hostState.paused = !hostState.paused;
       if (hostState.paused) {
         clearTimeout(hostLoopTimer);
-        cancelAnimationFrame(hostAnimFrame);
+        clearInterval(hostTickInterval);
         if (hostState.phase === 'QUESTION') {
           const elapsed = performance.now() - hostPhaseStartPerf;
           hostRemainingOnPauseMs = Math.max(0, hostPhaseDurationMs - elapsed);
@@ -671,7 +665,6 @@
       document.getElementById('homeBtn').classList.remove('hidden');
       subscribeRoomTopics(roomCode);
 
-      // 입장 패킷 전송
       const sendJoin = () => {
         if (!mqttClient || !isConnected) return;
         mqttClient.publish(`${topicBase(roomCode)}/join`, JSON.stringify({
@@ -687,7 +680,6 @@
     }
 
     function onPlayerStateReceived(state) {
-      // 새로운 문제(QUESTION)가 시작된 순간 각 스마트폰 내부 시계 기준으로 60fps 카운트다운 고정
       if (state.phase === 'QUESTION' && (state.qIndex !== lastRenderedQIndex || lastRenderedPhase !== 'QUESTION')) {
         lastRenderedQIndex = state.qIndex;
         mySelectedChoice = null;
@@ -720,7 +712,6 @@
         if (remaining > 0) {
           playerAnimFrame = requestAnimationFrame(tick);
         } else {
-          // 0.0초 도달 시 버튼 잠금
           document.querySelectorAll('.player-opt-btn').forEach(btn => {
             btn.disabled = true;
             btn.classList.add('opacity-60');
@@ -735,7 +726,7 @@
       if (mySelectedChoice !== null) return;
 
       const elapsed = performance.now() - playerLocalStartPerf;
-      if (elapsed > playerLocalDurationMs + 300) return; // 시간 초과
+      if (elapsed > playerLocalDurationMs + 300) return;
 
       mySelectedChoice = choiceIdx;
       playTone(659.25, 0.1, 'sine', 0.14);
@@ -743,6 +734,8 @@
       if (mqttClient && isConnected) {
         mqttClient.publish(`${topicBase(roomCode)}/answer`, JSON.stringify({
           clientId: myClientId,
+          name: myName,
+          avatar: myAvatar,
           qIndex: playerViewState.qIndex,
           choiceIndex: choiceIdx
         }));
@@ -752,7 +745,7 @@
 
     function resetToHome() {
       clearTimeout(hostLoopTimer);
-      cancelAnimationFrame(hostAnimFrame);
+      clearInterval(hostTickInterval);
       cancelAnimationFrame(playerAnimFrame);
       botTimers.forEach(t => clearTimeout(t));
       role = 'HOME';
@@ -792,7 +785,6 @@
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <!-- 참가자 입장 카드 -->
             <div class="p-6 rounded-2xl bg-slate-900 border border-slate-800 shadow-xl space-y-4">
               <div class="flex items-center gap-3">
                 <div class="w-11 h-11 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-2xl">📱</div>
@@ -819,7 +811,6 @@
               </div>
             </div>
 
-            <!-- 진행자(전광판) 방 만들기 카드 -->
             <div class="p-6 rounded-2xl bg-slate-900 border border-slate-800 shadow-xl flex flex-col justify-between space-y-4">
               <div class="space-y-3">
                 <div class="flex items-center gap-3">
@@ -845,16 +836,12 @@
       `;
     }
 
-    // ------------------------------------------
-    // 진행자(HOST) 화면 렌더링
-    // ------------------------------------------
     function renderHost(app) {
       if (hostState.phase === 'LOBBY') {
         const players = getSortedPlayers();
         const joinUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
         app.innerHTML = `
           <div class="space-y-5 animate-pop">
-            <!-- 방 코드 & QR 안내 -->
             <div class="p-5 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-5">
               <div class="space-y-2 text-center sm:text-left">
                 <span class="text-xs font-semibold uppercase tracking-wider text-indigo-400">참여 방 코드</span>
@@ -875,7 +862,6 @@
               <div class="p-3 bg-white rounded-xl shrink-0" id="qrBox"></div>
             </div>
 
-            <!-- 시간 미세 조정 및 시작 버튼 -->
             <div class="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
               <div class="flex items-center gap-4 text-xs text-slate-300">
                 <label class="flex items-center gap-2">
@@ -892,7 +878,6 @@
               </button>
             </div>
 
-            <!-- 접속한 참가자 목록 -->
             <div class="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
               <div class="flex items-center justify-between">
                 <h3 class="font-bold text-white">대기 중인 참가자 (${players.length}명)</h3>
@@ -934,7 +919,6 @@
 
         app.innerHTML = `
           <div class="flex-1 flex flex-col justify-between space-y-4 animate-pop">
-            <!-- 상단 진행 정보 & 일시정지 -->
             <div class="space-y-2">
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
@@ -955,7 +939,6 @@
                 </div>
               </div>
 
-              <!-- 10초 게이지 -->
               <div class="flex items-center gap-3">
                 <div class="flex-1 h-3 rounded-full bg-slate-800 overflow-hidden">
                   <div id="hostTimerBar" class="timer-bar h-full w-full ${isReveal ? 'bg-emerald-500' : 'bg-gradient-to-r from-rose-500 via-amber-400 to-emerald-400'}"
@@ -967,14 +950,12 @@
               </div>
             </div>
 
-            <!-- 문제 제시 박스 -->
             <div class="p-6 sm:p-8 rounded-2xl bg-slate-900 border border-slate-800 text-center shadow-xl">
               <p class="text-2xl sm:text-3xl font-extrabold text-white leading-snug break-keep">
                 ${escapeHtml(q.prompt)}
               </p>
             </div>
 
-            <!-- 4지선다 보기 -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               ${q.options.map((opt, idx) => {
                 const st = OPTION_STYLES[idx];
@@ -1066,9 +1047,6 @@
       }
     }
 
-    // ------------------------------------------
-    // 참가자(PLAYER) 모바일 화면 렌더링
-    // ------------------------------------------
     function renderPlayer(app) {
       if (!playerViewState) {
         app.innerHTML = `
@@ -1107,7 +1085,6 @@
 
         app.innerHTML = `
           <div class="flex-1 flex flex-col justify-between space-y-3 animate-pop">
-            <!-- 상단 내 점수 & 타이머 -->
             <div class="space-y-2">
               <div class="flex items-center justify-between text-xs font-bold">
                 <span class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
@@ -1126,7 +1103,6 @@
               </div>
             </div>
 
-            <!-- 문제 텍스트 -->
             <div class="p-4 sm:p-5 rounded-2xl bg-slate-900 border border-slate-800 text-center">
               <p class="text-lg sm:text-xl font-extrabold text-white leading-snug break-keep">
                 ${escapeHtml(q.prompt)}
@@ -1142,7 +1118,6 @@
               ` : ''}
             </div>
 
-            <!-- 모바일 터치 4지선다 버튼 -->
             <div class="grid grid-cols-1 gap-2.5 pb-2">
               ${q.options.map((opt, idx) => {
                 const stOpt = OPTION_STYLES[idx];
@@ -1225,7 +1200,6 @@
         .replace(/"/g, '&quot;');
     }
 
-    // 초기 실행
     connectMQTT();
     render();
   </script>
